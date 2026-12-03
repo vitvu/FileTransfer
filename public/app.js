@@ -36,6 +36,7 @@ let mode = "home"; // home (same-network devices) | room
 let ws = null;
 let session = 0; // bumped on every connect so events from stale sockets are ignored
 let pingTimer = 0;
+let lastPong = 0; // last time the server answered a ping: a socket that went silent is half-dead and must be replaced
 let me = null;
 let roomCode = "";
 let isCreator = false;
@@ -154,9 +155,25 @@ function renderStatic() {
 
 // Pressing "Send" opens the file picker and, at the same time, lets the other device know that someone is
 // choosing a file, so its popup is already waiting. Cancelling the picker withdraws that notice.
+// A connection whose channel is not open, or whose peer connection went away, is replaced rather than reused.
+function freshConn(pid) {
+  const c = conns.get(pid);
+  if (c && !c.relayCh) {
+    const st = c.pc.connectionState;
+    const dead = st === "failed" || st === "closed" || st === "disconnected" || (c.dc && c.dc.readyState !== "open" && c.opened);
+    if (dead && !c.tx && !c.rx) {
+      const f = queued.get(pid);
+      closeConn(pid);
+      if (f) queued.set(pid, f);
+      return null;
+    }
+  }
+  return conns.get(pid) || null;
+}
+
 function startPick(pid) {
   pickFor = pid;
-  const c = conns.get(pid) || mkConn(pid, true);
+  const c = freshConn(pid) || mkConn(pid, true);
   c.choosing = true;
   if (c.dc && c.dc.readyState === "open") c.dc.send(JSON.stringify({ t: "choosing", on: true }));
   $("#file").click();
@@ -241,11 +258,18 @@ function connect(kind, code) {
   ws = sock;
 
   sock.onopen = () => {
-    pingTimer = setInterval(() => sock.readyState === 1 && sock.send("ping"), 30000);
+    lastPong = Date.now();
+    pingTimer = setInterval(() => {
+      if (sock.readyState !== 1) return;
+      if (Date.now() - lastPong > 45000) return deadSocket(sock, gen); // no pong for 45 s
+      sock.send("ping");
+    }, 15000);
   };
   sock.binaryType = "arraybuffer";
   sock.onmessage = (e) => {
-    if (gen !== session || e.data === "pong") return;
+    if (gen !== session) return;
+    lastPong = Date.now();
+    if (e.data === "pong") return;
     if (typeof e.data !== "string") return relayIn(e.data); // an encrypted relay frame from the other device
     let m;
     try {
@@ -261,6 +285,31 @@ function connect(kind, code) {
     onWsClosed(e.code);
   };
 }
+
+// A WebSocket can die without any "close" event (sleeping phone, Wi-Fi change, throttled background tab). The device
+// list is then stale and every signal is lost silently: drop the socket and reconnect.
+function deadSocket(sock, gen) {
+  if (gen !== session) return;
+  clearInterval(pingTimer);
+  sock.onclose = null;
+  try {
+    sock.close();
+  } catch {}
+  onWsClosed(1006);
+}
+// Coming back to the tab / network: check the socket right away instead of waiting for the next ping.
+function recheckSocket() {
+  const sock = ws;
+  if (!sock) return;
+  const gen = session;
+  if (sock.readyState !== 1) return;
+  const before = lastPong;
+  sock.send("ping");
+  setTimeout(() => lastPong === before && deadSocket(sock, gen), 4000);
+}
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && recheckSocket());
+window.addEventListener("online", recheckSocket);
+window.addEventListener("pageshow", recheckSocket);
 
 // Application close codes sent by the server: 4404 no such room, 4423 room full, 4429 rate limited, 4500 busy.
 function onWsClosed(code) {
@@ -543,11 +592,12 @@ function peerName(pid) {
 
 function sendFile(pid, file) {
   if (file.size > MAX_SIZE) return setStatus(t("tooBig", file.name), true);
-  const c = conns.get(pid);
+  const c = freshConn(pid);
   if (c && c.dc && c.dc.readyState === "open") return startSend(c, file);
   queued.set(pid, file);
   if (!c) mkConn(pid, true);
   setStatus(t("connectingTo", peerName(pid)));
+  window.scrollTo({ top: 0, behavior: "smooth" }); // the status line is at the top: make sure it is seen
 }
 
 function startSend(c, file) {
@@ -570,6 +620,8 @@ function startSend(c, file) {
     if (thumb) ui.setThumb(thumb);
     if (!tx.cancelled && c.dc && c.dc.readyState === "open") {
       c.dc.send(JSON.stringify({ t: "offer", name: file.name, size: file.size, type: file.type, thumb: thumb || undefined }));
+      // The other device confirms with "got" as soon as the offer arrives; silence means a dead link.
+      tx.gotTimer = setTimeout(() => c.tx === tx && tx.state === "wait" && ui.info(t("noResponse")), 8000);
     }
   });
 }
@@ -579,6 +631,7 @@ function cancelTx(c, notify, msg, silent) {
   if (!tx) return;
   c.tx = null;
   tx.cancelled = true;
+  clearTimeout(tx.gotTimer);
   if (notify && c.dc && c.dc.readyState === "open") c.dc.send(JSON.stringify({ t: "cancel" }));
   if (silent) tx.ui.close();
   else tx.ui.end("fail", msg);
@@ -659,6 +712,12 @@ function onData(c, data) {
       break;
     case "offer":
       return onOffer(c, m, send);
+    case "got":
+      if (c.tx) {
+        clearTimeout(c.tx.gotTimer);
+        c.tx.ui.info(t("waitAccept", peerName(c.pid)));
+      }
+      break;
     case "accept":
       if (c.tx && c.tx.state === "wait") runSend(c);
       break;
@@ -704,6 +763,7 @@ function closePre(c) {
 }
 
 function onOffer(c, m, send) {
+  send({ t: "got" });
   if (c.routeKind === "relay") {
     // the relay only carries small files, one at a time per 30 s
     if (m.size > RELAY_MAX || relayWait()) return send({ t: "reject" });

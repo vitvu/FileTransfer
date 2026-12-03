@@ -79,6 +79,7 @@ const en = {
   rateLimited: "Too many attempts. Please wait a minute and try again.",
   p2pFail: "Could not connect directly (your network blocks peer-to-peer).",
   p2pTimeout: "Timed out while connecting to the other device.",
+  noResponse: "The other device is not responding. Ask it to reload the page, then try again.",
   langSwitch: "Tiếng Việt",
   themeToggle: "Switch light / dark theme",
 };
@@ -162,6 +163,7 @@ const vi = {
   rateLimited: "Bạn thử quá nhiều lần. Vui lòng đợi một phút rồi thử lại.",
   p2pFail: "Không kết nối trực tiếp được (mạng chặn P2P).",
   p2pTimeout: "Hết thời gian chờ kết nối với thiết bị kia.",
+  noResponse: "Thiết bị kia không phản hồi. Hãy tải lại trang ở thiết bị đó rồi thử lại.",
   langSwitch: "English",
   themeToggle: "Đổi giao diện sáng / tối",
 };
